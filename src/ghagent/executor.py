@@ -490,6 +490,19 @@ class JobExecutor:
         self.coding_agent_factory = coding_agent_factory
         self._worktree_ops = worktree_ops
 
+    # -- dry run ---------------------------------------------------------------
+
+    def _dry_run(self) -> bool:
+        """A dry run does every read and local step but sends nothing to
+        GitHub: no push, no PR, no comment, no thread resolution. Each write it
+        would have made is recorded on the job (notes['dry_run_actions']) so an
+        operator can see exactly what a real run would do."""
+        return bool(getattr(self.cfg, "dry_run", False))
+
+    def _record_dry_run(self, job: Job, kind: str, **fields) -> None:
+        job.notes["dry_run"] = True
+        job.notes.setdefault("dry_run_actions", []).append({"kind": kind, **fields})
+
     # -- injected dependencies ------------------------------------------------
 
     def _ops(self):
@@ -1157,24 +1170,31 @@ class JobExecutor:
         if produced and not target_branch:
             return self._fail(job, "no push target branch could be determined")
         if produced:
-            job.notes['publish_outcome'] = 'uncertain'
-            job.notes['publish_branch'] = target_branch
-            self._persist(job)  # A timeout or crash must retain reconciliation evidence.
-            rc, out, err = _run_git(
-                ["push", PUSH_REMOTE, f"{tested}:refs/heads/{target_branch}"],
-                cwd=wt, timeout=self.cfg.run_command_timeout_seconds)
-            if rc != 0:
-                # Uncertain or failed write: verify by re-reading before any retry.
-                _, known, remote_sha = _branch_info(self.gh, repo, target_branch)
-                if not (known and remote_sha == produced):
-                    return self._fail(job,
-                                      f"git push failed (rc={rc}): {_clip(err or out, 300)}")
-            job.notes['publish_outcome'] = 'confirmed'
-            job.produced_commits.append(produced)
-            self._persist(job)  # persist AFTER the remote write
-            # Sweep immediately: the review run starts the moment the push
-            # lands, and every further push invites another one.
-            self._cancel_copilot_runs(job)
+            if self._dry_run():
+                job.notes['publish_outcome'] = 'dry-run'
+                job.notes['publish_branch'] = target_branch
+                self._record_dry_run(job, "git-push", repo=repo, branch=target_branch, sha=tested,
+                                     argv=["git", "push", PUSH_REMOTE, f"{tested}:refs/heads/{target_branch}"])
+                self._persist(job)
+            else:
+                job.notes['publish_outcome'] = 'uncertain'
+                job.notes['publish_branch'] = target_branch
+                self._persist(job)  # A timeout or crash must retain reconciliation evidence.
+                rc, out, err = _run_git(
+                    ["push", PUSH_REMOTE, f"{tested}:refs/heads/{target_branch}"],
+                    cwd=wt, timeout=self.cfg.run_command_timeout_seconds)
+                if rc != 0:
+                    # Uncertain or failed write: verify by re-reading before any retry.
+                    _, known, remote_sha = _branch_info(self.gh, repo, target_branch)
+                    if not (known and remote_sha == produced):
+                        return self._fail(job,
+                                          f"git push failed (rc={rc}): {_clip(err or out, 300)}")
+                job.notes['publish_outcome'] = 'confirmed'
+                job.produced_commits.append(produced)
+                self._persist(job)  # persist AFTER the remote write
+                # Sweep immediately: the review run starts the moment the push
+                # lands, and every further push invites another one.
+                self._cancel_copilot_runs(job)
         if refusal:
             job.notes["pr_head_refusal"] = refusal
             job.notes["companion_branch"] = target_branch
@@ -1201,7 +1221,14 @@ class JobExecutor:
                 return self._halt_stopped(job)
 
         # (d2) one summary comment per job.
-        if comment_number:
+        if self._dry_run():
+            summary = responder.build_comment_body(job.job_id, self._summary_text(
+                job, result, tested, verification_note, refusal,
+                unlinked_threads, target_branch))
+            self._record_dry_run(job, "summary-comment", repo=repo, number=comment_number,
+                                 body=summary)
+            self._persist(job)
+        elif comment_number:
             body = responder.build_comment_body(job.job_id, self._summary_text(
                 job, result, tested, verification_note, refusal,
                 unlinked_threads, target_branch))
@@ -1230,6 +1257,8 @@ class JobExecutor:
 
     def _cancel_copilot_runs(self, job: Job) -> None:
         """Stop Copilot code-review runs that fired on OUR commits.
+
+        Nothing is pushed in a dry run, so there is nothing to sweep.
 
         The account-level auto-review setting is not exposed to any API this
         worker can reach (verified 2026-10-17: repo/user copilot endpoints
@@ -1311,19 +1340,28 @@ class JobExecutor:
             if int(root) not in job.posted_comment_ids:  # duplicate suppression
                 body = responder.build_comment_body(
                     job.job_id, _thread_reply_text(t, produced, gate_ok, why))
-                try:
-                    if self._stopped(job.job_id):
-                        self._halt_stopped(job)
+                if self._dry_run():
+                    self._record_dry_run(job, "inline-reply", repo=repo, number=job.number,
+                                         root=int(root), body=body)
+                    self._persist(job)
+                else:
+                    try:
+                        if self._stopped(job.job_id):
+                            self._halt_stopped(job)
+                            return
+                        rid = responder.reply_inline(self.gh, repo, job.number,
+                                                     int(root), body)
+                    except responder.ResponderError as exc:
+                        self._fail(job, f"inline reply failed on thread "
+                                        f"{t.get('id')}: {_short(exc)}")
                         return
-                    rid = responder.reply_inline(self.gh, repo, job.number,
-                                                 int(root), body)
-                except responder.ResponderError as exc:
-                    self._fail(job, f"inline reply failed on thread "
-                                    f"{t.get('id')}: {_short(exc)}")
-                    return
-                job.posted_comment_ids.append(rid)
-                self._persist(job)
+                    job.posted_comment_ids.append(rid)
+                    self._persist(job)
             if gate_ok:
+                if self._dry_run():
+                    self._record_dry_run(job, "resolve-thread", thread_id=t["id"])
+                    self._persist(job)
+                    continue
                 try:
                     if self._stopped(job.job_id):
                         self._halt_stopped(job)
@@ -1366,6 +1404,11 @@ class JobExecutor:
                 f"{_clip(job.notes.get('agent_summary'), 2000)}\n\n"
                 f"Verification: {job.notes.get('verification', '')}\n"
                 f"Tested commit: {tested}\n")
+        if self._dry_run():
+            self._record_dry_run(job, "pr-create", repo=repo, base=base, head=branch,
+                                 title=title, body=body)
+            self._persist(job)
+            return {}
         path = responder._write_temp(body)
         job.notes['publish_outcome'] = 'uncertain'
         self._persist(job)
@@ -1397,6 +1440,10 @@ class JobExecutor:
         notes = job.notes
         lines = [f"gha-worker run for {job.kind.value} #{job.number} "
                  f"(job {job.job_id})"]
+        if notes.get("dry_run"):
+            lines.append("DRY RUN: nothing was pushed, opened, posted or resolved. "
+                         "Recorded writes: "
+                         + ", ".join(a.get("kind", "?") for a in notes.get("dry_run_actions", [])))
         if notes.get("no_changes"):
             lines.append("No file changes were produced, so nothing was pushed.")
         else:

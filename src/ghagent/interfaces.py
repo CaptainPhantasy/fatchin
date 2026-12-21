@@ -66,6 +66,10 @@ class Config:
     rest_api_version: str = "2022-11-28"
     poll_interval_seconds: int = 120
     command_prefix: str = "/agent"
+    # Dry run for the /agent path: jobs run locally (retrieve, work, verify)
+    # but nothing is sent to GitHub — no push, no PR, no comment, no thread
+    # resolution. Each write is recorded on the job as notes['dry_run_actions'].
+    dry_run: bool = False
     allowed_command_users: list[int] = field(default_factory=list)  # GitHub numeric user IDs
     repos: list[RepoConfig] = field(default_factory=list)
     model: ModelConfig = field(default_factory=ModelConfig)

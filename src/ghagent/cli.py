@@ -199,6 +199,8 @@ def _install_signal_handlers(stop_event) -> dict:
 
 def _cmd_run(args, factories: _Factories) -> int:
     cfg = _load_config_for_run(args.config)
+    if getattr(args, "dry_run", False):
+        cfg.dry_run = True
     _require_destination(cfg)
     env = _load_env(args.env_file)
     try:
@@ -619,6 +621,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("run", help="run the daemon in the foreground")
     add_common(sp)
+    sp.add_argument("--dry-run", action="store_true",
+                    help="do every local step but send nothing to GitHub "
+                         "(no push, PR, comment or resolution); overrides dry_run in the config")
     sp.set_defaults(func=_cmd_run)
 
     sp = sub.add_parser("once", help="run one job without the daemon")
