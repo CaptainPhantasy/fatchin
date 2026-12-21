@@ -145,6 +145,23 @@ class RunExitCodesTest(CliTestBase):
                 if expected != 0:
                     self.assertTrue(err.strip(), "expected an error message")
 
+    def test_run_dry_run_flag_marks_the_worker_config(self):
+        seen = {}
+        cfg = write_config(self.tmp)
+        self.preserve_signal_handlers()
+
+        def factory(c, e):
+            seen['dry_run'] = c.dry_run
+            return FakeWorker("ok")
+
+        code, out, err = self.run_main(["run", "-c", cfg, "--dry-run"], worker_factory=factory)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(seen['dry_run'], "--dry-run must switch the /agent path to dry run")
+        seen.clear()
+        code, out, err = self.run_main(["run", "-c", cfg], worker_factory=factory)
+        self.assertEqual(code, 0, err)
+        self.assertFalse(seen['dry_run'], "without the flag the config default applies")
+
     def test_run_missing_config_is_exit_1(self):
         code, out, err = self.run_main(
             ["run", "-c", str(self.tmp / "nope.toml")],

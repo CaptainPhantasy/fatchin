@@ -1,5 +1,6 @@
 """Executor flow tests: full fakes only — no network, no sibling modules."""
 import base64
+import dataclasses
 import json
 import re
 import unittest
@@ -678,6 +679,34 @@ class ImplementIssueTests(unittest.TestCase):
         self.assertTrue(gh_rec.bodies[-1].startswith(interfaces.COMMENT_MARKER))
         self.assertIn(("prune",), wt.calls)
 
+    def test_dry_run_implement_pushes_nothing_and_opens_no_pr(self):
+        # /agent implement ignored dry_run and opened a real PR (#4): a dry
+        # run must do the local work and record every write without sending it.
+        agent = FakeAgent(AgentResult(
+            summary="Widget added.", changed_files=["src/widget.py"],
+            worktree_path=WT_PATH, final_commit_sha=COMMIT,
+            checks=[{"command": "make test", "exit": 0, "passed": True,
+                     "output_tail": "ok"}], model_calls_used=2))
+        job = make_job(kind=JobKind.IMPLEMENT_ISSUE, number=7, head_sha="")
+        cfg = dataclasses.replace(default_cfg(), dry_run=True)
+        job, queue, wt, agent, git, gh_rec = run_job(job, self.issue_gh(),
+                                                     cfg=cfg, agent=agent)
+        self.assertEqual(job.state, JobState.DONE, job.error)
+        self.assertEqual(git.calls, [], "a dry run must not push")
+        self.assertEqual(gh_rec.calls, [], "a dry run must not open a PR or comment")
+        self.assertNotIn("created_pr", job.notes)
+        self.assertEqual(job.produced_commits, [])
+        self.assertTrue(job.notes["dry_run"])
+        actions = job.notes["dry_run_actions"]
+        self.assertEqual([a["kind"] for a in actions], ["git-push", "pr-create", "summary-comment"])
+        self.assertEqual(actions[0]["branch"], "ghagent/issue-7")
+        self.assertEqual(actions[0]["argv"][0], "git")
+        self.assertEqual(actions[1]["head"], "ghagent/issue-7")
+        self.assertEqual(actions[1]["base"], "main")
+        self.assertIn("DRY RUN", actions[2]["body"])
+        self.assertEqual(job.notes["publish_outcome"], "dry-run")
+        self.assertIn(("prune",), wt.calls)
+
     def test_issue_number_that_is_a_pr_fails_without_working(self):
         gh = self.issue_gh()
         gh.issue = {"number": 12, "title": "x", "state": "open",
@@ -695,6 +724,22 @@ class ImplementIssueTests(unittest.TestCase):
         self.assertTrue(executor._looks_like_pr({"isPullRequest": True}))
         self.assertFalse(executor._looks_like_pr({"title": "plain issue"}))
         self.assertTrue(executor._looks_like_pr(None))
+
+    def test_dry_run_fix_replies_resolves_and_summarizes_without_sending(self):
+        job = make_job()
+        cfg = dataclasses.replace(default_cfg(), dry_run=True)
+        job, queue, wt, agent, git, gh_rec = run_job(job, happy_gh(), cfg=cfg)
+        self.assertEqual(job.state, JobState.DONE, job.error)
+        self.assertEqual(git.calls, [], "a dry run must not push")
+        self.assertEqual(gh_rec.calls, [], "a dry run must not reply, resolve or comment")
+        self.assertEqual(job.posted_comment_ids, [])
+        self.assertEqual(job.resolved_thread_ids, [])
+        kinds = [a["kind"] for a in job.notes["dry_run_actions"]]
+        self.assertEqual(kinds[0], "git-push")
+        self.assertIn("inline-reply", kinds)
+        self.assertIn("resolve-thread", kinds)
+        self.assertEqual(kinds[-1], "summary-comment")
+        self.assertIn("DRY RUN", job.notes["dry_run_actions"][-1]["body"])
 
 
 class ForkedHeadTests(unittest.TestCase):
